@@ -2,6 +2,7 @@
 
 ![merlin](merlin.png)
 
+works only in claude code with cmd and on windows. too lazy to make a proper install guide but you can point the repo to your claude if you want this
 ## what he does
 
 - cooks while claude is working, chills when it's done
