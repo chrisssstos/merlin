@@ -6,7 +6,9 @@
 - Drag: move him, the terminal comes along. Move the terminal: he comes along.
 - Right click: your Claude tabs (pick one to switch to it), Hide Merlin, Quit Merlin.
   A hidden Merlin comes back when you click his taskbar button or start Merlin again.
-- With more than one tab open, a small caption above his head shows the title of the tab you are on.
+- With more than one tab open, a small caption above his head shows the title of the tab you are on:
+  for a few seconds when you switch tabs, and while the mouse is on him.
+- He always stands next to the terminal, and gets out of the way while it is maximised or full screen.
 - The terminal stays above other windows while it is open.
 - While any Claude Code session is working he plays the "Processing" animation.
 - The Claude terminal has no taskbar button of its own; Merlin's button stands for both.
@@ -21,6 +23,7 @@ import random
 import sys
 import tempfile
 import time
+import traceback
 from datetime import datetime, timezone
 import tkinter as tk
 
@@ -33,9 +36,13 @@ POLL_MS = 1000       # how often to check Claude
 STALE_S = 15 * 60    # a transcript untouched this long counts as not working
 TAIL_BYTES = 512 * 1024
 ANIM_MS = 180        # terminal growing out of / shrinking into Merlin
+CAPTION_MS = 4000    # how long the tab title shows after it changes
 WORK_ANIM = "Processing"
 IDLE_ANIMS = ["Blink"] * 6 + ["Idle1_1", "Idle1_2", "Idle1_3", "Idle1_4", "Idle2_1", "Idle2_2"]
 KEY = "#ff00ff"      # window colour that Windows makes see-through
+APP_ID = "MerlinBuddy"   # his taskbar identity
+STATE_FILE = os.path.join(tempfile.gettempdir(), "merlin-state.json")   # what he thinks is going on
+ERROR_FILE = os.path.join(tempfile.gettempdir(), "merlin-error.log")    # his last few errors
 WAKE_FILE = os.path.join(tempfile.gettempdir(), "merlin-wake")  # starting Merlin again un-hides him
 
 user32 = ctypes.windll.user32
@@ -279,6 +286,14 @@ def beside_pos(hwnd, w, h, mx, my, mw, mh):
     return x, y
 
 
+def side_of(mx, my, mw, mh):
+    """Which side of the terminal Merlin stands on, by the same rule as beside_pos:
+    ("R" or "L", "B" or "T") = right or left of it, bottoms or tops level."""
+    wa = work_area(mx + mw // 2, my + mh // 2)
+    return ("R" if mx + mw // 2 > (wa.left + wa.right) // 2 else "L",
+            "B" if my + mh // 2 > (wa.top + wa.bottom) // 2 else "T")
+
+
 def place_beside(hwnd, merlin_rect):
     """Move a window (keeping its size) next to Merlin."""
     l, t, r, b = window_rect(hwnd)
@@ -356,6 +371,37 @@ def terminal_tabs(hwnd):
         if obj:
             _com(obj, 2)()
     return tabs
+
+
+class PROPERTYKEY(ctypes.Structure):
+    _fields_ = [("fmtid", GUID), ("pid", wt.DWORD)]
+
+
+class PROPVARIANT(ctypes.Structure):   # only ever holds a text value here
+    _fields_ = [("vt", ctypes.c_ushort), ("reserved", ctypes.c_ushort * 3),
+                ("text", ctypes.c_wchar_p), ("unused", ctypes.c_void_p)]
+
+
+def set_pin_details(hwnd, app_id, command, name, icon):
+    """Tell Windows what "Pin to taskbar" on this window should create: the command that
+    starts it again, its name and its icon. Without this a pin gets the python.exe icon."""
+    shell32 = ctypes.windll.shell32
+    shell32.SHGetPropertyStoreForWindow.argtypes = [wt.HWND, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
+    store = ctypes.c_void_p()
+    iid = _guid("{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}")   # IPropertyStore
+    if shell32.SHGetPropertyStoreForWindow(hwnd, ctypes.byref(iid), ctypes.byref(store)) != 0 or not store:
+        return False
+    set_value = _com(store, 6, ctypes.POINTER(PROPERTYKEY), ctypes.POINTER(PROPVARIANT))
+    ok = True
+    # System.AppUserModel: 5 = ID, 2 = RelaunchCommand, 4 = RelaunchDisplayNameResource, 3 = RelaunchIconResource
+    for pid, text in ((5, app_id), (2, command), (4, name), (3, icon)):
+        key = PROPERTYKEY(_guid("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}"), pid)
+        value = PROPVARIANT()
+        value.vt, value.text = 31, text   # VT_LPWSTR
+        ok = set_value(ctypes.byref(key), ctypes.byref(value)) == 0 and ok
+    _com(store, 7)()   # commit
+    _com(store, 2)()   # release
+    return ok
 
 
 def plain_title(title):
@@ -436,6 +482,8 @@ class Merlin:
                                       padx=6, pady=3, wraplength=self.w - 14)   # never wider than him
         self.caption_label.pack(padx=1, pady=1)
         self.title_text = None
+        self.caption_on = False
+        self.caption_timer = None
 
         self.menu = tk.Menu(root, tearoff=0)   # filled in each time it opens
         root.protocol("WM_DELETE_WINDOW", self.quit)
@@ -443,6 +491,8 @@ class Merlin:
         self.label.bind("<B1-Motion>", self.on_drag)
         self.label.bind("<ButtonRelease-1>", self.on_release)
         self.label.bind("<Button-3>", self.show_menu)
+        self.label.bind("<Enter>", lambda e: self.caption_show(None))
+        self.label.bind("<Leave>", lambda e: self.caption_show(500))
 
         self.taskbar = Taskbar()
         self.untabbed = set()    # terminal windows whose taskbar button we removed
@@ -460,10 +510,45 @@ class Merlin:
         self.hidden_at = None    # where he stood before "Hide Merlin"
         self.terms = []          # the Claude terminal windows, refreshed every second
         self.term_rect = None    # where the terminal was on the last look
+        self.side = ("R", "B")   # he stands right of the terminal, bottoms level, until dragged elsewhere
+        self.term_was_fg = False
+        self.tucked = False      # out of sight because the terminal fills the screen
+        self.busy_since = 0.0
+        self.follow_ticks, self.follow_slowest = 0, 0.0   # since the last state write
+        self.errors = []
+        root.report_callback_exception = lambda *exc: self.oops("callback")
         self.play("Show")
         self.poll()
         self.watch_foreground()
         self.follow()
+
+    # --- when something goes wrong ---
+    def oops(self, where):
+        """Note an error in a small log (each different one once) and carry on."""
+        text = f"{where}: {traceback.format_exc()}"
+        if text not in self.errors:
+            self.errors.append(text)
+            try:
+                with open(ERROR_FILE, "w", encoding="utf-8") as f:
+                    f.write("\n".join(self.errors[-10:]))
+            except OSError:
+                pass
+
+    def write_state(self):
+        state = {"time": time.strftime("%H:%M:%S"), "pos": self.pos, "side": self.side, "busy": self.busy,
+                 "dragging": self.dragging, "hidden_at": self.hidden_at, "tucked": self.tucked,
+                 "terms": self.terms, "term_rect": self.term_rect, "working": self.working,
+                 "title": self.title_text, "errors": len(self.errors),
+                 "follow_ticks": self.follow_ticks, "follow_slowest_ms": round(self.follow_slowest, 1)}
+        self.follow_ticks, self.follow_slowest = 0, 0.0
+        real = wt.RECT()
+        user32.GetWindowRect(self.hwnd, ctypes.byref(real))
+        state["window_at"] = (real.left, real.top)
+        try:
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(state, f)
+        except OSError:
+            pass
 
     # --- his own taskbar button ---
     def setup_taskbar_button(self):
@@ -474,6 +559,11 @@ class Merlin:
         user32.SetWindowLongPtrW(self.hwnd, -20, (ex & ~0x80) | 0x40000)  # a normal app window, not a tool window
         # minimisable, so a click on his taskbar button always does something we can notice
         user32.SetWindowLongPtrW(self.hwnd, -16, user32.GetWindowLongPtrW(self.hwnd, -16) | 0x20000)
+        try:
+            self.pin_ok = set_pin_details(self.hwnd, APP_ID, f'"{sys.executable}" "{os.path.abspath(__file__)}"',
+                                          "Merlin", os.path.join(HERE, "merlin.ico"))
+        except Exception:
+            self.pin_ok = False
         user32.ShowWindow(self.hwnd, 5)
         self.set_icon()
         self.root.after(1000, self.set_icon)   # again once Tk has settled, or its feather icon wins
@@ -499,9 +589,14 @@ class Merlin:
     def rect(self):
         return self.pos[0], self.pos[1], self.w, self.h
 
+    def put_window(self, x, y):
+        """Move his window now. (Tk's own geometry call waits for a quiet moment that may not come.)"""
+        user32.SetWindowPos(self.hwnd, None, x, y, 0, 0, MOVE)
+
     def move_to(self, x, y):
         self.pos = (x, y)
-        self.root.geometry(f"+{x}+{y}")
+        if not self.tucked:
+            self.put_window(x, y)
         self.place_caption()
 
     def show_title(self, text):
@@ -509,11 +604,28 @@ class Merlin:
             self.title_text = text
             if text:
                 self.caption_label.configure(text=text)
-            self.place_caption()
+                self.caption_show(CAPTION_MS)   # a new title: show it for a moment
+            else:
+                self.place_caption()
+
+    def caption_show(self, hide_after):
+        """Show the caption; hide it again after this many ms (None = stay)."""
+        if self.caption_timer:
+            self.root.after_cancel(self.caption_timer)
+            self.caption_timer = None
+        self.caption_on = True
+        self.place_caption()
+        if hide_after is not None:
+            self.caption_timer = self.root.after(hide_after, self.caption_hide)
+
+    def caption_hide(self):
+        self.caption_timer = None
+        self.caption_on = False
+        self.place_caption()
 
     def place_caption(self):
         """Above his head (below if there is no room); off screen when there is nothing to say."""
-        if not self.title_text or self.hidden_at:
+        if not self.title_text or self.hidden_at or self.tucked or not self.caption_on:
             self.caption.geometry(f"+{AWAY}+{AWAY}")
             return
         self.caption.update_idletasks()
@@ -644,7 +756,8 @@ class Merlin:
         try:
             self.tend_terminals()
         except Exception:
-            pass
+            self.oops("tend_terminals")
+        self.write_state()
         self.root.after(POLL_MS, self.poll)
 
     def tend_terminals(self):
@@ -662,6 +775,8 @@ class Merlin:
                 if current and len(tabs) > 1:   # with one tab there is nothing to tell apart
                     title = plain_title(name)
         self.show_title(title)
+        if self.caption_on:
+            self.place_caption()   # keep it over his head wherever he has gone
         terms = set(self.terms)
         for hwnd in terms:
             self.taskbar.delete(hwnd)
@@ -691,6 +806,10 @@ class Merlin:
             if self.hidden_at or not (x <= pt.x < x + w and y <= pt.y < y + h):
                 self.taskbar_click()
         self.was_fg = mine
+        term_fg = fg in self.terms
+        if term_fg and not self.term_was_fg:
+            self.stay_above()   # clicking the terminal raised it over him
+        self.term_was_fg = term_fg
         self.root.after(150, self.watch_foreground)
 
     def taskbar_click(self):
@@ -701,29 +820,61 @@ class Merlin:
 
     def follow(self):
         """When you move the terminal, Merlin goes with it."""
+        start = time.perf_counter()
         try:
             self.follow_terminal()
         except Exception:
-            pass
+            self.oops("follow_terminal")
+        self.follow_ticks += 1
+        self.follow_slowest = max(self.follow_slowest, (time.perf_counter() - start) * 1000)
         self.root.after(16, self.follow)
 
     def follow_terminal(self):
+        """Stand next to the terminal wherever it is: beside its corner when there is room,
+        inside the corner when there is not, and out of sight while it fills the screen."""
         hwnd = self.terms[0] if self.terms else None
-        if not hwnd or not user32.IsWindow(hwnd) or user32.IsIconic(hwnd) or user32.IsZoomed(hwnd) or is_away(hwnd):
+        if not hwnd or not user32.IsWindow(hwnd) or user32.IsIconic(hwnd) or is_away(hwnd):
             self.term_rect = None
+            self.tuck(False)
             return
-        r = wt.RECT()
-        user32.GetWindowRect(hwnd, ctypes.byref(r))
-        new, old = (r.left, r.top, r.right, r.bottom), self.term_rect
-        self.term_rect = new
-        if old is None or old == new or self.busy or self.dragging or self.hidden_at:
+        new = self.term_rect = window_rect(hwnd)
+        if self.dragging and not user32.GetAsyncKeyState(0x01) & 0x8000:
+            self.dragging = False   # the mouse button is up; its release never reached us
+        if self.busy and time.perf_counter() - self.busy_since > 2.0:
+            self.busy = False       # a show / hide animation that never finished
+            self.overlay.withdraw()
+        if self.busy or self.dragging or self.hidden_at:
+            return   # checked every time, not only when the terminal moved, so he can never be left behind
+        pad_l, pad_t, pad_r, pad_b = _pads.get(hwnd, (0, 0, 0, 0))
+        l, t, r, b = new[0] + pad_l, new[1] + pad_t, new[2] - pad_r, new[3] - pad_b   # the visible frame
+        wa = work_area((l + r) // 2, (t + b) // 2)
+        if l <= wa.left and t <= wa.top and r >= wa.right and b >= wa.bottom:
+            self.tuck(True)    # maximised or full screen: get out of the way
             return
-        mx, my, mw, mh = self.rect()
-        # go by the terminal edge he stands next to, so resizing the far side leaves him alone
-        dx = new[2] - old[2] if mx + mw / 2 > (old[0] + old[2]) / 2 else new[0] - old[0]
-        dy = new[3] - old[3] if my + mh / 2 > (old[1] + old[3]) / 2 else new[1] - old[1]
-        if dx or dy:
-            self.move_to(mx + dx, my + dy)
+        self.tuck(False)
+        fits_right, fits_left = r + self.w <= wa.right, l - self.w >= wa.left
+        if self.side[0] == "R":
+            x = r if fits_right else l - self.w if fits_left else wa.right - self.w
+        else:
+            x = l - self.w if fits_left else r if fits_right else wa.left
+        y = b - self.h if self.side[1] == "B" else t
+        y = max(wa.top, min(y, wa.bottom - self.h))
+        if (x, y) != self.pos:
+            self.move_to(x, y)
+            self.stay_above()
+
+    def tuck(self, away):
+        """Park his window off screen while the terminal fills the screen; he keeps his spot."""
+        if away != self.tucked:
+            self.tucked = away
+            x, y = (AWAY, AWAY) if away else self.pos
+            self.put_window(x, y)
+            self.place_caption()
+
+    def stay_above(self):
+        """Both are always-on-top windows; keep him (and his caption) the upper one."""
+        self.root.lift()
+        self.caption.lift()
 
     # --- the terminal ---
     def toggle(self):
@@ -743,6 +894,7 @@ class Merlin:
 
     def bring_out(self, terms):
         merlin = self.rect()
+        self.side = side_of(*merlin)
         growing = []   # (hwnd, where its window ends up)
         for hwnd in terms:
             if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
@@ -780,6 +932,7 @@ class Merlin:
     def slide(self, items, opening, started=None, done=None):
         """Draw live pictures of the windows growing out of Merlin, or shrinking into him."""
         self.busy = True
+        self.busy_since = time.perf_counter()
         mx, my, mw, mh = self.rect()
         cx, cy = mx + mw // 2, my + mh // 2
         wa = work_area(cx, cy)
@@ -847,6 +1000,7 @@ class Merlin:
         if self.dragged or abs(dx) > 4 or abs(dy) > 4:
             self.dragged = True
             self.move_to(wx + dx, wy + dy)
+            self.side = side_of(*self.rect())
             for hwnd in self.riders:
                 place_beside(hwnd, self.rect())
             self.term_rect = None
@@ -867,6 +1021,10 @@ def main():
         for p in busy:
             print("  ", p)
         print("claude terminals:", sorted(claude_terminal_pids()))
+        for path in (STATE_FILE, ERROR_FILE):
+            if os.path.exists(path):
+                print(f"--- {path}")
+                print(open(path, encoding="utf-8").read())
         return
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateMutexW.restype = wt.HANDLE
@@ -879,7 +1037,7 @@ def main():
     except Exception:
         pass
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MerlinBuddy")  # own taskbar identity
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)  # own taskbar identity
     except Exception:
         pass
     Merlin().root.mainloop()
