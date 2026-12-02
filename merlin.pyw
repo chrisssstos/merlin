@@ -5,7 +5,8 @@
   (it is parked off screen, not minimised, and comes back when Merlin quits).
 - Drag: move him, the terminal comes along. Move the terminal: he comes along.
 - Right click: your Claude tabs (pick one to switch to it), Hide Merlin, Quit Merlin.
-  A hidden Merlin comes back when you click his taskbar button.
+  A hidden Merlin comes back when you click his taskbar button or start Merlin again.
+- With more than one tab open, a small caption above his head shows the title of the tab you are on.
 - The terminal stays above other windows while it is open.
 - While any Claude Code session is working he plays the "Processing" animation.
 - The Claude terminal has no taskbar button of its own; Merlin's button stands for both.
@@ -18,6 +19,7 @@ import json
 import os
 import random
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 import tkinter as tk
@@ -34,6 +36,7 @@ ANIM_MS = 180        # terminal growing out of / shrinking into Merlin
 WORK_ANIM = "Processing"
 IDLE_ANIMS = ["Blink"] * 6 + ["Idle1_1", "Idle1_2", "Idle1_3", "Idle1_4", "Idle2_1", "Idle2_2"]
 KEY = "#ff00ff"      # window colour that Windows makes see-through
+WAKE_FILE = os.path.join(tempfile.gettempdir(), "merlin-wake")  # starting Merlin again un-hides him
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -311,6 +314,7 @@ def _guid(text):
 
 
 _uia = None
+_patterns = []   # COM objects behind the last terminal_tabs() answer
 
 
 def terminal_tabs(hwnd):
@@ -325,6 +329,8 @@ def terminal_tabs(hwnd):
                                ctypes.byref(_guid("{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}")), ctypes.byref(_uia))
     window, everything, found = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
     tabs = []
+    while _patterns:
+        _com(_patterns.pop(), 2)()   # release; the switch functions handed out before are now dead
     if _com(_uia, 6, wt.HWND, out)(hwnd, ctypes.byref(window)) != 0 or not window:   # ElementFromHandle
         return tabs
     _com(_uia, 21, out)(ctypes.byref(everything))                                     # CreateTrueCondition
@@ -343,12 +349,19 @@ def terminal_tabs(hwnd):
             _com(item, 14, ctypes.c_int, ctypes.POINTER(GUID), out)(10010, ctypes.byref(select_iid), ctypes.byref(pattern))
             if pattern:
                 _com(pattern, 6, ctypes.POINTER(wt.BOOL))(ctypes.byref(selected))
+                _patterns.append(pattern)
                 tabs.append((name.value or "tab", bool(selected.value), _com(pattern, 3)))
         _com(item, 2)()   # release
     for obj in (found, everything, window):
         if obj:
             _com(obj, 2)()
     return tabs
+
+
+def plain_title(title):
+    """Tab title without Claude's status mark in front."""
+    first, _, rest = title.partition(" ")
+    return rest if rest and len(first) == 1 and not first.isalnum() else title
 
 
 class Taskbar:
@@ -413,6 +426,17 @@ class Merlin:
         self.overlay.configure(bg=KEY)
         self.overlay.withdraw()
 
+        # caption above his head: the title of the terminal tab you are on
+        self.caption = tk.Toplevel(root)
+        self.caption.overrideredirect(True)
+        self.caption.attributes("-topmost", True)
+        self.caption.configure(bg="black")
+        self.caption.geometry(f"+{AWAY}+{AWAY}")
+        self.caption_label = tk.Label(self.caption, bg="#ffffe1", fg="black", font=("Segoe UI", 9),
+                                      padx=6, pady=3, wraplength=self.w - 14)   # never wider than him
+        self.caption_label.pack(padx=1, pady=1)
+        self.title_text = None
+
         self.menu = tk.Menu(root, tearoff=0)   # filled in each time it opens
         root.protocol("WM_DELETE_WINDOW", self.quit)
         self.label.bind("<ButtonPress-1>", self.on_press)
@@ -448,6 +472,8 @@ class Merlin:
         ex = user32.GetWindowLongPtrW(self.hwnd, -20)
         user32.ShowWindow(self.hwnd, 0)
         user32.SetWindowLongPtrW(self.hwnd, -20, (ex & ~0x80) | 0x40000)  # a normal app window, not a tool window
+        # minimisable, so a click on his taskbar button always does something we can notice
+        user32.SetWindowLongPtrW(self.hwnd, -16, user32.GetWindowLongPtrW(self.hwnd, -16) | 0x20000)
         user32.ShowWindow(self.hwnd, 5)
         self.set_icon()
         self.root.after(1000, self.set_icon)   # again once Tk has settled, or its feather icon wins
@@ -476,6 +502,27 @@ class Merlin:
     def move_to(self, x, y):
         self.pos = (x, y)
         self.root.geometry(f"+{x}+{y}")
+        self.place_caption()
+
+    def show_title(self, text):
+        if text != self.title_text:
+            self.title_text = text
+            if text:
+                self.caption_label.configure(text=text)
+            self.place_caption()
+
+    def place_caption(self):
+        """Above his head (below if there is no room); off screen when there is nothing to say."""
+        if not self.title_text or self.hidden_at:
+            self.caption.geometry(f"+{AWAY}+{AWAY}")
+            return
+        self.caption.update_idletasks()
+        w, h = self.caption.winfo_reqwidth(), self.caption.winfo_reqheight()
+        mx, my, mw, mh = self.rect()
+        wa = work_area(mx + mw // 2, my + mh // 2)
+        x = max(min(mx + mw // 2 - w // 2, wa.right - w), wa.left)
+        y = my - h - 4 if my - h - 4 >= wa.top else my + mh + 4
+        self.caption.geometry(f"+{x}+{y}")
 
     # --- right-click menu ---
     def show_menu(self, e):
@@ -485,19 +532,24 @@ class Merlin:
             tabs = [(hwnd,) + tab for hwnd in claude_terminal_windows() for tab in terminal_tabs(hwnd)]
         except Exception:
             tabs = []
-        for hwnd, title, current, select in tabs:
+        counts = {}
+        for hwnd, title, current, _ in tabs:
+            i = counts[hwnd] = counts.get(hwnd, -1) + 1
             menu.add_command(label=("\u2022 " if current else "   ") + title,
-                             command=lambda h=hwnd, s=select: self.go_to_tab(h, s))
+                             command=lambda h=hwnd, i=i: self.go_to_tab(h, i))
         if tabs:
             menu.add_separator()
         menu.add_command(label="Hide Merlin", command=self.hide)
         menu.add_command(label="Quit Merlin", command=self.quit)
         menu.tk_popup(e.x_root, e.y_root)
 
-    def go_to_tab(self, hwnd, select):
+    def go_to_tab(self, hwnd, index):
         if self.busy:
             return
-        select()
+        tabs = terminal_tabs(hwnd)
+        if index < len(tabs):
+            tabs[index][2]()   # switch
+            self.show_title(plain_title(tabs[index][0]))
         self.bring_out([hwnd])
 
     def hide(self):
@@ -505,7 +557,7 @@ class Merlin:
         self.hidden_at = self.pos
         self.move_to(AWAY, AWAY)
         back = self.last_fg if self.last_fg and user32.IsWindow(self.last_fg) else user32.GetShellWindow()
-        user32.SetForegroundWindow(back)
+        self.root.after(150, lambda: user32.SetForegroundWindow(back))   # once the menu has let go
 
     def unhide(self):
         x, y = self.hidden_at
@@ -598,7 +650,18 @@ class Merlin:
     def tend_terminals(self):
         """The Claude terminal has no taskbar button of its own (Merlin stands for both)
         and stays above other windows while it is open."""
+        if os.path.exists(WAKE_FILE):   # Merlin was started again: come out of hiding
+            os.remove(WAKE_FILE)
+            if self.hidden_at:
+                self.unhide()
         self.terms = claude_terminal_windows()
+        title = None
+        if self.terms and not user32.IsIconic(self.terms[0]) and not is_away(self.terms[0]):
+            tabs = terminal_tabs(self.terms[0])
+            for name, current, _ in tabs:
+                if current and len(tabs) > 1:   # with one tab there is nothing to tell apart
+                    title = plain_title(name)
+        self.show_title(title)
         terms = set(self.terms)
         for hwnd in terms:
             self.taskbar.delete(hwnd)
@@ -613,20 +676,28 @@ class Merlin:
         fg = user32.GetForegroundWindow()
         pid = wt.DWORD()
         user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
-        mine = pid.value == os.getpid()
-        if fg and not mine:
+        if fg and pid.value != os.getpid():
             self.last_fg = fg
-        if mine and not self.was_fg:
+        mine = fg == self.hwnd
+        if user32.IsIconic(self.hwnd):
+            # his taskbar button was clicked while he was already in front: Windows minimised him
+            user32.ShowWindow(self.hwnd, 4)
+            self.taskbar_click()
+        elif mine and not self.was_fg:
             # he just came to the front: his taskbar button (or Alt+Tab) unless the mouse is on him
             pt = wt.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
             x, y, w, h = self.rect()
-            if self.hidden_at:
-                self.unhide()
-            elif not (x <= pt.x < x + w and y <= pt.y < y + h):
-                self.toggle()
+            if self.hidden_at or not (x <= pt.x < x + w and y <= pt.y < y + h):
+                self.taskbar_click()
         self.was_fg = mine
         self.root.after(150, self.watch_foreground)
+
+    def taskbar_click(self):
+        if self.hidden_at:
+            self.unhide()
+        else:
+            self.toggle()
 
     def follow(self):
         """When you move the terminal, Merlin goes with it."""
@@ -796,6 +867,12 @@ def main():
         for p in busy:
             print("  ", p)
         print("claude terminals:", sorted(claude_terminal_pids()))
+        return
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = wt.HANDLE
+    main.mutex = k32.CreateMutexW(None, False, "MerlinBuddyOnlyOne")
+    if ctypes.get_last_error() == 183:   # he is already running: wake him instead of starting a twin
+        open(WAKE_FILE, "w").close()
         return
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)  # per monitor, so positions are right on both screens
