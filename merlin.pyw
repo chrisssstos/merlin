@@ -878,7 +878,8 @@ class Merlin:
 
     # --- the terminal ---
     def toggle(self):
-        """Show the Claude terminal beside him, or put it away if it was already in front."""
+        """Show the Claude terminal beside him, or put it away if it is on screen.
+        It is always-on-top while he runs, so on screen means in view, with or without the focus."""
         if self.busy:
             return
         terms = claude_terminal_windows()
@@ -887,7 +888,7 @@ class Merlin:
             self.interrupt()
             return
         hidden = [h for h in terms if is_away(h) or user32.IsIconic(h)]
-        if not hidden and self.last_fg in terms:
+        if not hidden:
             self.put_away(terms)
         else:
             self.bring_out(terms)
